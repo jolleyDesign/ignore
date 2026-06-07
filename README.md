@@ -6,7 +6,7 @@ Add things to your `.gitignore` without opening an editor.
 ignore node_modules '*.log' .env
 ```
 
-That's it. If a `.gitignore` doesn't exist, it creates one — always at the repo root, no matter where you run it from. Duplicates are skipped, and directories automatically get a trailing `/`.
+That's it. If a `.gitignore` doesn't exist, it creates one; always at the repo root, no matter where you run it from. Duplicates are skipped, and directories automatically get a trailing `/`.
 
 ## Usage
 
