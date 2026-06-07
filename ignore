@@ -1,0 +1,216 @@
+#!/usr/bin/env bash
+#
+# ignore — add entries to .gitignore from the command line
+#
+# Usage:
+#   ignore <pattern>...                  add patterns to .gitignore
+#   ignore -l, --list                    list current .gitignore
+#   ignore -r, --remove <pattern>...     remove patterns from .gitignore
+#   ignore -u, --untrack <pattern>...    add patterns AND untrack them (git rm -r --cached)
+#   ignore -g, --global <pattern>...     add to your global gitignore instead
+#   ignore -c, --comment "msg" <pat>...  add a comment line above the new entries
+#   ignore -t, --template <name>         append a github/gitignore template (e.g. node, python, go)
+#   ignore -n, --dry-run <pattern>...    dry run — show what would change
+#   ignore -e, --edit                    open .gitignore in $EDITOR
+#   ignore -h, --help                    show this help
+
+set -euo pipefail
+
+# print the comment header (lines 3+) as help text
+usage() { awk 'NR > 2 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "$0"; }
+
+die() { echo "ignore: $*" >&2; exit 1; }
+
+# no arguments at all → show usage
+[ $# -gt 0 ] || { usage; exit 0; }
+
+# --- option parsing -----------------------------------------------------------
+# translate long options to their short equivalents for getopts
+args=()
+done_opts=false
+for arg in "$@"; do
+  if $done_opts; then args+=("$arg"); continue; fi
+  case "$arg" in
+    --) done_opts=true; args+=("$arg") ;;
+    --help)       args+=(-h) ;;
+    --list)       args+=(-l) ;;
+    --remove)     args+=(-r) ;;
+    --untrack)    args+=(-u) ;;
+    --global)     args+=(-g) ;;
+    --dry-run)    args+=(-n) ;;
+    --edit)       args+=(-e) ;;
+    --comment)    args+=(-c) ;;
+    --comment=*)  args+=(-c "${arg#*=}") ;;
+    --template)   args+=(-t) ;;
+    --template=*) args+=(-t "${arg#*=}") ;;
+    --*)          die "unknown option: $arg (try --help)" ;;
+    *)            args+=("$arg") ;;
+  esac
+done
+set -- "${args[@]}"
+
+list=false remove=false untrack=false global=false dry=false edit=false
+comment="" template=""
+
+while getopts ":lrugnec:t:h" opt; do
+  case "$opt" in
+    l) list=true ;;
+    r) remove=true ;;
+    u) untrack=true ;;
+    g) global=true ;;
+    n) dry=true ;;
+    e) edit=true ;;
+    c) comment="$OPTARG" ;;
+    t) template="$OPTARG" ;;
+    h) usage; exit 0 ;;
+    \?) die "unknown option: -$OPTARG (try -h)" ;;
+    :)  die "option -$OPTARG requires an argument" ;;
+  esac
+done
+shift $((OPTIND - 1))
+
+# --- resolve the target gitignore --------------------------------------------
+if $global; then
+  target=$(git config --global core.excludesFile || true)
+  target="${target:-$HOME/.gitignore_global}"
+  target="${target/#\~/$HOME}"
+  # make sure git actually uses it
+  git config --global core.excludesFile "$target" >/dev/null
+else
+  # put .gitignore at the repo root if we're in a repo, else cwd
+  root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+  target="$root/.gitignore"
+fi
+
+[ -f "$target" ] || touch "$target"
+
+# --- modes that take no patterns ----------------------------------------------
+if $list; then
+  cat "$target"
+  exit 0
+fi
+
+if $edit; then
+  exec "${EDITOR:-vi}" "$target"
+fi
+
+# --- template mode (github/gitignore) -------------------------------------------
+if [ -n "$template" ]; then
+  base="https://raw.githubusercontent.com/github/gitignore/main"
+  # capitalize first letter to match repo naming (node → Node, python → Python)
+  cap="$(tr '[:lower:]' '[:upper:]' <<< "${template:0:1}")${template:1}"
+
+  body=""
+  for candidate in "$template" "$cap" "Global/$template" "Global/$cap"; do
+    if body=$(curl -fsSL "$base/$candidate.gitignore" 2>/dev/null); then
+      name="$candidate"
+      break
+    fi
+    body=""
+  done
+
+  # fallback: case-insensitive lookup against the repo's file list (macos → Global/macOS)
+  if [ -z "$body" ]; then
+    path=$(curl -fsSL "https://api.github.com/repos/github/gitignore/git/trees/main?recursive=1" 2>/dev/null \
+      | grep -oE '"path": ?"[^"]+\.gitignore"' | cut -d'"' -f4 \
+      | grep -iE "(^|/)${template}\.gitignore$" | head -1) || true
+    if [ -n "$path" ]; then
+      name="${path%.gitignore}"
+      body=$(curl -fsSL "$base/$path" 2>/dev/null) || body=""
+    fi
+  fi
+  [ -n "$body" ] || die "no template found for '$template' (see https://github.com/github/gitignore)"
+
+  marker="# --- $name.gitignore (github/gitignore) ---"
+  if grep -qxF -- "$marker" "$target"; then
+    echo "template already present: $name"
+  elif $dry; then
+    echo "would append template: $name ($(wc -l <<< "$body" | tr -d ' ') lines)"
+  else
+    {
+      [ -s "$target" ] && echo ""
+      echo "$marker"
+      echo "$body"
+    } >> "$target"
+    echo "appended template: $name"
+  fi
+
+  # allow extra patterns alongside -t; otherwise we're done
+  [ $# -gt 0 ] || exit 0
+fi
+
+[ $# -gt 0 ] || die "no patterns given (try -h)"
+
+# --- normalize a path into a gitignore pattern ---------------------------------
+normalize() {
+  local p="$1"
+  p="${p%/}"                      # strip trailing slash, re-add for dirs below
+  if [ -d "$p" ]; then
+    echo "$p/"
+  else
+    echo "$p"
+  fi
+}
+
+# --- remove mode ----------------------------------------------------------------
+if $remove; then
+  for raw in "$@"; do
+    pat=$(normalize "$raw")
+    if grep -qxF -- "$pat" "$target"; then
+      if $dry; then
+        echo "would remove: $pat"
+      else
+        tmp=$(mktemp)
+        grep -vxF -- "$pat" "$target" > "$tmp" || true
+        mv "$tmp" "$target"
+        echo "removed: $pat"
+      fi
+    else
+      echo "not found: $pat"
+    fi
+  done
+  exit 0
+fi
+
+# --- add mode --------------------------------------------------------------------
+added=()
+for raw in "$@"; do
+  pat=$(normalize "$raw")
+  if grep -qxF -- "$pat" "$target"; then
+    echo "already ignored: $pat"
+    continue
+  fi
+  added+=("$pat")
+done
+
+if [ ${#added[@]} -eq 0 ]; then
+  echo "nothing to do."
+  exit 0
+fi
+
+if $dry; then
+  [ -n "$comment" ] && echo "would add: # $comment"
+  for pat in "${added[@]}"; do echo "would add: $pat"; done
+  exit 0
+fi
+
+{
+  # keep the file tidy: blank line before a new commented block
+  if [ -n "$comment" ]; then
+    [ -s "$target" ] && echo ""
+    echo "# $comment"
+  fi
+  for pat in "${added[@]}"; do echo "$pat"; done
+} >> "$target"
+
+for pat in "${added[@]}"; do echo "added: $pat"; done
+
+# --- untrack already-committed files ------------------------------------------
+if $untrack; then
+  $global && die "-u doesn't make sense with -g"
+  git rev-parse --git-dir >/dev/null 2>&1 || die "-u requires a git repo"
+  for pat in "${added[@]}"; do
+    git rm -r --cached --ignore-unmatch -q -- "${pat%/}" && echo "untracked: $pat"
+  done
+  echo "note: run 'git commit' to record the untracking."
+fi
